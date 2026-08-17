@@ -230,18 +230,30 @@ constexpr IndexType Dimensions = FeatureTransformer::OutputDimensions;
 
 using Tiling = SIMDTiling<Dimensions, Dimensions, PSQTBuckets>;
 
-template<int sign>
+// AVX2 has 16 ymm registers, but NumRegistersSIMD is a conservative 12, so
+// Tiling::NumRegs resolves to 8 and the feature index list is traversed 8 times.
+// The incremental paths hold fewer values live than refresh/hybrid and can use
+// the whole register file, halving the number of passes. Other targets keep
+// NumRegistersSIMD: AVX-512 already resolves to 16, and narrower register files
+// would spill.
+#if defined(USE_AVX2) && !defined(USE_AVX512)
+using IncTiling = SIMDTiling<Dimensions, Dimensions, PSQTBuckets, 16>;
+#else
+using IncTiling = Tiling;
+#endif
+
+template<int sign, typename TL>
 sf_always_inline inline void apply_psq_features(IndexType                       j,
                                                 vec_t                           acc[],
                                                 const PSQFeatureSet::IndexList& list,
                                                 const FeatureTransformer&       ft) {
     static_assert(sign == 1 || sign == -1);
 
-    const usize tileOff = j * Tiling::TileHeight;
+    const usize tileOff = j * TL::TileHeight;
     for (int i = 0; i < list.ssize(); ++i)
     {
         auto* column = reinterpret_cast<const vec_t*>(&ft.weights[list[i] * Dimensions + tileOff]);
-        for (IndexType k = 0; k < Tiling::NumRegs; ++k)
+        for (IndexType k = 0; k < TL::NumRegs; ++k)
             if constexpr (sign == +1)
                 acc[k] = vec_add_16(acc[k], column[k]);
             else
@@ -249,20 +261,20 @@ sf_always_inline inline void apply_psq_features(IndexType                       
     }
 }
 
-template<int sign>
+template<int sign, typename TL>
 sf_always_inline inline void apply_threat_features(IndexType j,
-                                                   vec_t     acc[Tiling::NumRegs],
+                                                   vec_t     acc[TL::NumRegs],
                                                    const ThreatFeatureSet::IndexList& list,
                                                    const FeatureTransformer&          ft) {
     static_assert(sign == 1 || sign == -1);
 
-    const usize tileOff = j * Tiling::TileHeight;
+    const usize tileOff = j * TL::TileHeight;
     for (int i = 0; i < list.ssize(); ++i)
     {
         auto* column =
           reinterpret_cast<const vec_i8_t*>(&ft.threatAndPpWeights[list[i] * Dimensions + tileOff]);
     #ifdef USE_NEON
-        for (IndexType k = 0; k < Tiling::NumRegs; k += 2)
+        for (IndexType k = 0; k < TL::NumRegs; k += 2)
         {
             if constexpr (sign == +1)
             {
@@ -276,7 +288,7 @@ sf_always_inline inline void apply_threat_features(IndexType j,
             }
         }
     #elif defined(USE_LSX) && !defined(USE_LASX)
-        for (IndexType k = 0; k < Tiling::NumRegs; k += 2)
+        for (IndexType k = 0; k < TL::NumRegs; k += 2)
         {
             if constexpr (sign == +1)
             {
@@ -292,7 +304,7 @@ sf_always_inline inline void apply_threat_features(IndexType j,
             }
         }
     #else
-        for (IndexType k = 0; k < Tiling::NumRegs; ++k)
+        for (IndexType k = 0; k < TL::NumRegs; ++k)
             if constexpr (sign == +1)
                 acc[k] = vec_add_16(acc[k], vec_convert_8_16(column[k]));
             else
@@ -301,19 +313,19 @@ sf_always_inline inline void apply_threat_features(IndexType j,
     }
 }
 
-template<int sign, usize MaxLen, typename IdxType>
+template<int sign, typename TL, usize MaxLen, typename IdxType>
 sf_always_inline inline void apply_psqt(IndexType                         j,
-                                        psqt_vec_t                        psqt[Tiling::NumPsqtRegs],
+                                        psqt_vec_t                        psqt[TL::NumPsqtRegs],
                                         const ValueList<IdxType, MaxLen>& list,
                                         const PSQTWeightType*             weights) {
     static_assert(sign == 1 || sign == -1);
 
-    const usize psqtTileOff = j * Tiling::PsqtTileHeight;
+    const usize psqtTileOff = j * TL::PsqtTileHeight;
     for (int i = 0; i < list.ssize(); ++i)
     {
         auto* column =
           reinterpret_cast<const psqt_vec_t*>(&weights[list[i] * PSQTBuckets + psqtTileOff]);
-        for (IndexType k = 0; k < Tiling::NumPsqtRegs; ++k)
+        for (IndexType k = 0; k < TL::NumPsqtRegs; ++k)
             if constexpr (sign == +1)
                 psqt[k] = vec_add_psqt_32(psqt[k], column[k]);
             else
@@ -340,44 +352,44 @@ void apply_combined(Color                              perspective,
 
 #ifdef VECTOR
 
-    vec_t      acc[Tiling::NumRegs];
-    psqt_vec_t psqt[Tiling::NumPsqtRegs];
+    vec_t      acc[IncTiling::NumRegs];
+    psqt_vec_t psqt[IncTiling::NumPsqtRegs];
 
-    for (IndexType j = 0; j < Dimensions / Tiling::TileHeight; ++j)
+    for (IndexType j = 0; j < Dimensions / IncTiling::TileHeight; ++j)
     {
-        const usize tileOff  = j * Tiling::TileHeight;
+        const usize tileOff  = j * IncTiling::TileHeight;
         auto*       fromTile = reinterpret_cast<const vec_t*>(&fromAcc[tileOff]);
         auto*       toTile   = reinterpret_cast<vec_t*>(&toAcc[tileOff]);
 
-        for (IndexType k = 0; k < Tiling::NumRegs; ++k)
+        for (IndexType k = 0; k < IncTiling::NumRegs; ++k)
             acc[k] = fromTile[k];
 
-        apply_psq_features<-1>(j, acc, psqRemoved, featureTransformer);
-        apply_psq_features<+1>(j, acc, psqAdded, featureTransformer);
+        apply_psq_features<-1, IncTiling>(j, acc, psqRemoved, featureTransformer);
+        apply_psq_features<+1, IncTiling>(j, acc, psqAdded, featureTransformer);
 
-        apply_threat_features<-1>(j, acc, thrRemoved, featureTransformer);
-        apply_threat_features<+1>(j, acc, thrAdded, featureTransformer);
+        apply_threat_features<-1, IncTiling>(j, acc, thrRemoved, featureTransformer);
+        apply_threat_features<+1, IncTiling>(j, acc, thrAdded, featureTransformer);
 
-        for (IndexType k = 0; k < Tiling::NumRegs; k++)
+        for (IndexType k = 0; k < IncTiling::NumRegs; k++)
             vec_store(&toTile[k], acc[k]);
     }
 
-    for (IndexType j = 0; j < PSQTBuckets / Tiling::PsqtTileHeight; ++j)
+    for (IndexType j = 0; j < PSQTBuckets / IncTiling::PsqtTileHeight; ++j)
     {
-        const usize psqtTileOff  = j * Tiling::PsqtTileHeight;
+        const usize psqtTileOff  = j * IncTiling::PsqtTileHeight;
         auto*       fromTilePsqt = reinterpret_cast<const psqt_vec_t*>(&fromPsqtAcc[psqtTileOff]);
         auto*       toTilePsqt   = reinterpret_cast<psqt_vec_t*>(&toPsqtAcc[psqtTileOff]);
 
-        for (IndexType k = 0; k < Tiling::NumPsqtRegs; ++k)
+        for (IndexType k = 0; k < IncTiling::NumPsqtRegs; ++k)
             psqt[k] = fromTilePsqt[k];
 
-        apply_psqt<-1>(j, psqt, psqRemoved, featureTransformer.psqtWeights.data());
-        apply_psqt<+1>(j, psqt, psqAdded, featureTransformer.psqtWeights.data());
+        apply_psqt<-1, IncTiling>(j, psqt, psqRemoved, featureTransformer.psqtWeights.data());
+        apply_psqt<+1, IncTiling>(j, psqt, psqAdded, featureTransformer.psqtWeights.data());
 
-        apply_psqt<-1>(j, psqt, thrRemoved, featureTransformer.threatAndPpPsqtWeights.data());
-        apply_psqt<+1>(j, psqt, thrAdded, featureTransformer.threatAndPpPsqtWeights.data());
+        apply_psqt<-1, IncTiling>(j, psqt, thrRemoved, featureTransformer.threatAndPpPsqtWeights.data());
+        apply_psqt<+1, IncTiling>(j, psqt, thrAdded, featureTransformer.threatAndPpPsqtWeights.data());
 
-        for (IndexType k = 0; k < Tiling::NumPsqtRegs; ++k)
+        for (IndexType k = 0; k < IncTiling::NumPsqtRegs; ++k)
             vec_store_psqt(&toTilePsqt[k], psqt[k]);
     }
 
@@ -787,8 +799,8 @@ void update_accumulator_hybrid(Color                     perspective,
         for (IndexType k = 0; k < Tiling::NumRegs; ++k)
             acc[k] = newEntryTile[k];
 
-        apply_psq_features<-1>(j, acc, newRemove, featureTransformer);
-        apply_psq_features<+1>(j, acc, newAdd, featureTransformer);
+        apply_psq_features<-1, Tiling>(j, acc, newRemove, featureTransformer);
+        apply_psq_features<+1, Tiling>(j, acc, newAdd, featureTransformer);
 
         for (IndexType k = 0; k < Tiling::NumRegs; ++k)
         {
@@ -802,11 +814,11 @@ void update_accumulator_hybrid(Color                     perspective,
         }
 
         // ... then we adjust
-        apply_psq_features<+1>(j, acc, oldRemove, featureTransformer);
-        apply_psq_features<-1>(j, acc, oldAdd, featureTransformer);
+        apply_psq_features<+1, Tiling>(j, acc, oldRemove, featureTransformer);
+        apply_psq_features<-1, Tiling>(j, acc, oldAdd, featureTransformer);
 
-        apply_threat_features<-1>(j, acc, thrRemoved, featureTransformer);
-        apply_threat_features<+1>(j, acc, thrAdded, featureTransformer);
+        apply_threat_features<-1, Tiling>(j, acc, thrRemoved, featureTransformer);
+        apply_threat_features<+1, Tiling>(j, acc, thrAdded, featureTransformer);
 
         for (IndexType k = 0; k < Tiling::NumRegs; k++)
             vec_store(&toTile[k], acc[k]);
@@ -825,8 +837,8 @@ void update_accumulator_hybrid(Color                     perspective,
         for (IndexType k = 0; k < Tiling::NumPsqtRegs; ++k)
             psqt[k] = newEntryTilePsqt[k];
 
-        apply_psqt<-1>(j, psqt, newRemove, featureTransformer.psqtWeights.data());
-        apply_psqt<+1>(j, psqt, newAdd, featureTransformer.psqtWeights.data());
+        apply_psqt<-1, Tiling>(j, psqt, newRemove, featureTransformer.psqtWeights.data());
+        apply_psqt<+1, Tiling>(j, psqt, newAdd, featureTransformer.psqtWeights.data());
 
         for (IndexType k = 0; k < Tiling::NumPsqtRegs; ++k)
         {
@@ -835,11 +847,11 @@ void update_accumulator_hybrid(Color                     perspective,
             psqt[k] = vec_sub_psqt_32(psqt[k], oldEntryTilePsqt[k]);
         }
 
-        apply_psqt<+1>(j, psqt, oldRemove, featureTransformer.psqtWeights.data());
-        apply_psqt<-1>(j, psqt, oldAdd, featureTransformer.psqtWeights.data());
+        apply_psqt<+1, Tiling>(j, psqt, oldRemove, featureTransformer.psqtWeights.data());
+        apply_psqt<-1, Tiling>(j, psqt, oldAdd, featureTransformer.psqtWeights.data());
 
-        apply_psqt<-1>(j, psqt, thrRemoved, featureTransformer.threatAndPpPsqtWeights.data());
-        apply_psqt<+1>(j, psqt, thrAdded, featureTransformer.threatAndPpPsqtWeights.data());
+        apply_psqt<-1, Tiling>(j, psqt, thrRemoved, featureTransformer.threatAndPpPsqtWeights.data());
+        apply_psqt<+1, Tiling>(j, psqt, thrAdded, featureTransformer.threatAndPpPsqtWeights.data());
 
         for (IndexType k = 0; k < Tiling::NumPsqtRegs; ++k)
             vec_store_psqt(&toTilePsqt[k], psqt[k]);
@@ -977,13 +989,13 @@ void update_accumulator_refresh_cache(Color                     perspective,
         for (IndexType k = 0; k < Tiling::NumRegs; ++k)
             acc[k] = entryTile[k];
 
-        apply_psq_features<-1>(j, acc, removed, featureTransformer);
-        apply_psq_features<+1>(j, acc, added, featureTransformer);
+        apply_psq_features<-1, Tiling>(j, acc, removed, featureTransformer);
+        apply_psq_features<+1, Tiling>(j, acc, added, featureTransformer);
 
         for (IndexType k = 0; k < Tiling::NumRegs; k++)
             vec_store(&entryTile[k], acc[k]);
 
-        apply_threat_features<+1>(j, acc, active, featureTransformer);
+        apply_threat_features<+1, Tiling>(j, acc, active, featureTransformer);
 
         for (IndexType k = 0; k < Tiling::NumRegs; k++)
             vec_store(&accTile[k], acc[k]);
@@ -999,13 +1011,13 @@ void update_accumulator_refresh_cache(Color                     perspective,
         for (IndexType k = 0; k < Tiling::NumPsqtRegs; ++k)
             psqt[k] = entryTilePsqt[k];
 
-        apply_psqt<-1>(j, psqt, removed, featureTransformer.psqtWeights.data());
-        apply_psqt<+1>(j, psqt, added, featureTransformer.psqtWeights.data());
+        apply_psqt<-1, Tiling>(j, psqt, removed, featureTransformer.psqtWeights.data());
+        apply_psqt<+1, Tiling>(j, psqt, added, featureTransformer.psqtWeights.data());
 
         for (IndexType k = 0; k < Tiling::NumPsqtRegs; ++k)
             vec_store_psqt(&entryTilePsqt[k], psqt[k]);
 
-        apply_psqt<+1>(j, psqt, active, featureTransformer.threatAndPpPsqtWeights.data());
+        apply_psqt<+1, Tiling>(j, psqt, active, featureTransformer.threatAndPpPsqtWeights.data());
 
         for (IndexType k = 0; k < Tiling::NumPsqtRegs; ++k)
             vec_store_psqt(&accTilePsqt[k], psqt[k]);

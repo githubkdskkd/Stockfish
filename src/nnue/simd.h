@@ -474,7 +474,10 @@ dotprod_m128_add_dpbusd_epi32(int32x4_t& acc, int8x16_t a, int8x16_t b) {
 
 
 // Compute optimal SIMD register count for feature transformer accumulation.
-template<IndexType TransformedFeatureWidth, IndexType HalfDimensions, IndexType PSQTBuckets>
+template<IndexType TransformedFeatureWidth,
+         IndexType HalfDimensions,
+         IndexType PSQTBuckets,
+         int       MaxRegs = NumRegistersSIMD>
 class SIMDTiling {
 #ifdef VECTOR
         // We use __m* types as template arguments, which causes GCC to emit warnings
@@ -491,7 +494,7 @@ class SIMDTiling {
         constexpr usize LaneSize     = sizeof(LaneType);
 
         static_assert(RegisterSize >= LaneSize);
-        static_assert(MaxRegisters <= NumRegistersSIMD);
+        static_assert(MaxRegisters <= 32);
         static_assert(MaxRegisters > 0);
         static_assert(NumRegistersSIMD > 0);
         static_assert(RegisterSize % LaneSize == 0);
@@ -515,7 +518,7 @@ class SIMDTiling {
 
    public:
     static constexpr int NumRegs =
-      BestRegisterCount<vec_t, WeightType, TransformedFeatureWidth, NumRegistersSIMD>();
+      BestRegisterCount<vec_t, WeightType, TransformedFeatureWidth, MaxRegs>();
     static constexpr int NumPsqtRegs =
       BestRegisterCount<psqt_vec_t, PSQTWeightType, PSQTBuckets, NumRegistersSIMD>();
 
