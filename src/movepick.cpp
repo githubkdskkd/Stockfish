@@ -210,44 +210,74 @@ ExtMove* MovePicker::score(const MoveList<Type>& ml) {
     }
 
     ExtMove* it = cur;
+
+    if constexpr (Type == QUIETS)
+    {
+        const auto& pawnRow = sharedHistory->pawn_entry(pos);
+
+        // Flat, loop-invariant base pointers into the history tables. The stores
+        // into ExtMove::value below cannot be proven not to alias these tables,
+        // so without hoisting each base address is reloaded on every iteration.
+        const auto* const mhRow  = &(*mainHistory)[us][0];
+        const auto* const pwRow  = &pawnRow[0][0];
+        const auto* const ch0    = &(*continuationHistory[0])[0][0];
+        const auto* const ch1    = &(*continuationHistory[1])[0][0];
+        const auto* const ch2    = &(*continuationHistory[2])[0][0];
+        const auto* const ch3    = &(*continuationHistory[3])[0][0];
+        const auto* const ch5    = &(*continuationHistory[5])[0][0];
+        const bool        lowPly = ply < LOW_PLY_HISTORY_SIZE;
+        const auto* const lpRow  = lowPly ? &(*lowPlyHistory)[ply][0] : nullptr;
+        const int         lpDiv  = 1 + ply;
+
+        for (auto move : ml)
+        {
+            ExtMove& m = *it++;
+            m          = move;
+
+            const Square    from = m.from_sq();
+            const Square    to   = m.to_sq();
+            const Piece     pc   = pos.moved_piece(m);
+            const PieceType pt   = type_of(pc);
+            const usize     idx  = usize(pc) * SQUARE_NB + usize(to);
+
+            // histories
+            int value = 2 * int(mhRow[m.raw()]);
+            value += 2 * int(pwRow[idx]);
+            value += int(ch0[idx]);
+            value += int(ch1[idx]);
+            value += int(ch2[idx]);
+            value += int(ch3[idx]);
+            value += int(ch5[idx]);
+
+            // bonus for checks
+            value += ((pos.check_squares(pt) & to) && pos.see_ge(m, -75)) * 16384;
+
+            // penalty for moving to a square threatened by a lesser piece
+            // or bonus for escaping an attack by a lesser piece.
+            int v = 20 * (bool(threatByLesser[pt] & from) - bool(threatByLesser[pt] & to));
+            value += PieceValue[pt] * v;
+
+            if (lowPly)
+                value += 8 * int(lpRow[m.raw()]) / lpDiv;
+
+            m.value = value;
+        }
+
+        return it;
+    }
+
     for (auto move : ml)
     {
         ExtMove& m = *it++;
         m          = move;
 
-        const Square    from          = m.from_sq();
-        const Square    to            = m.to_sq();
-        const Piece     pc            = pos.moved_piece(m);
-        const PieceType pt            = type_of(pc);
-        const Piece     capturedPiece = pos.piece_on(to);
+        const Square to            = m.to_sq();
+        const Piece  pc            = pos.moved_piece(m);
+        const Piece  capturedPiece = pos.piece_on(to);
 
         if constexpr (Type == CAPTURES)
             m.value = (*captureHistory)[pc][to][type_of(capturedPiece)]
                     + 7 * int(PieceValue[capturedPiece]);
-
-        else if constexpr (Type == QUIETS)
-        {
-            // histories
-            m.value = 2 * (*mainHistory)[us][m.raw()];
-            m.value += 2 * sharedHistory->pawn_entry(pos)[pc][to];
-            m.value += (*continuationHistory[0])[pc][to];
-            m.value += (*continuationHistory[1])[pc][to];
-            m.value += (*continuationHistory[2])[pc][to];
-            m.value += (*continuationHistory[3])[pc][to];
-            m.value += (*continuationHistory[5])[pc][to];
-
-            // bonus for checks
-            m.value += ((pos.check_squares(pt) & to) && pos.see_ge(m, -75)) * 16384;
-
-            // penalty for moving to a square threatened by a lesser piece
-            // or bonus for escaping an attack by a lesser piece.
-            int v = 20 * (bool(threatByLesser[pt] & from) - bool(threatByLesser[pt] & to));
-            m.value += PieceValue[pt] * v;
-
-
-            if (ply < LOW_PLY_HISTORY_SIZE)
-                m.value += 8 * (*lowPlyHistory)[ply][m.raw()] / (1 + ply);
-        }
 
         else  // Type == EVASIONS
         {

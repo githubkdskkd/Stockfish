@@ -1244,7 +1244,26 @@ void Position::update_piece_threats(Piece               pc,
     const Bitboard blackPawns = pieces(BLACK, PAWN);
 
 
-    Bitboard threatened       = attacks_bb(pc, s, occupied) & occupiedNoK;
+    // bAttacks and rAttacks above already hold dual_magic(s).both_attacks_bb(
+    // occupied); calling attacks_bb(pc, s, occupied) here would recompute it,
+    // as the runtime piece type prevents the compiler from reusing the result.
+    Bitboard threatened;
+    switch (type_of(pc))
+    {
+    case BISHOP :
+        threatened = bAttacks;
+        break;
+    case ROOK :
+        threatened = rAttacks;
+        break;
+    case QUEEN :
+        threatened = bAttacks | rAttacks;
+        break;
+    default :
+        threatened = attacks_bb(pc, s, occupied);
+        break;
+    }
+    threatened &= occupiedNoK;
     Bitboard incoming_threats = PseudoAttacks[KNIGHT][s] & knights;
 
     if (type_of(pc) == KNIGHT || type_of(pc) == ROOK)
